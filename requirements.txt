@@ -1,5 +1,5 @@
 accelerate
-diffusers>=0.35.0
+diffusers>=0.36.0
 imageio[ffmpeg]
 matplotlib
 numpy
