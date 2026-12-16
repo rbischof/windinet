@@ -43,6 +43,18 @@ To download manually:
 huggingface-cli download rabischof/windinet --local-dir checkpoints/
 ```
 
+### DPA models
+
+The same Hugging Face repository holds two further wind models from [Anchoring VAE Fine-Tuning to Its Latent Diffusion Prior](https://arxiv.org/abs/2611.31651) (DPA). Their VAEs (encoder and decoder) were fine-tuned with diffusion prior anchoring, and their DiTs were fine-tuned on the new latents with the WinDiNet recipe. Select one with `model` in the config or `--model`:
+
+| `--model` | Backbone | Test VRMSE (1,000 simulations) | Hugging Face subfolder |
+|---|---|---|---|
+| `windinet` (default) | LTX-Video 2B v0.9.6-dev, decoder-only VAE adaptation | 0.521 | repository root |
+| `dpa-ltxv` | LTX-Video 2B v0.9.6-dev | 0.449 | `dpa-ltxv/` |
+| `dpa-wan2.2` | Wan2.2-TI2V-5B | 0.420 | `dpa-wan2.2/` |
+
+VRMSE as evaluated in the DPA paper (2 sampling steps), for the released checkpoints. `dpa-wan2.2` needs a CUDA GPU with about 24 GB of memory. `--hf_repo` points to another Hub repository or to a local directory with the same layout.
+
 ## Inference
 
 ### Input format
@@ -58,6 +70,10 @@ See `examples/footprints/` for sample inputs and `examples/predictions/` for cor
 ```bash
 python scripts/inference.py configs/inference.yaml \
     --input_dir examples/footprints/
+
+# a DPA model
+python scripts/inference.py configs/inference.yaml \
+    --input_dir examples/footprints/ --model dpa-wan2.2
 ```
 
 All three checkpoints are downloaded automatically on first run. Settings are in `configs/inference.yaml`. CLI flags (`--checkpoint`, `--num_inference_steps`, etc.) override the config.
@@ -156,3 +172,7 @@ WinDiNet modifies LTX-Video in two ways:
 ## Acknowledgements
 
 Built on [LTX-Video-Trainer](https://github.com/Lightricks/LTX-Video-Trainer) by Lightricks, licensed under Apache 2.0.
+
+## License
+
+The code is licensed under Apache 2.0. The model weights on Hugging Face are derivatives of LTX-Video 2B v0.9.6-dev and are distributed under the [LTXV Open Weights License 0.X](https://huggingface.co/rabischof/windinet/blob/main/LICENSE.txt), which includes use restrictions. The `dpa-wan2.2` weights are derived from Wan2.2-TI2V-5B and are licensed under Apache 2.0.
