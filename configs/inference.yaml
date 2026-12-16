@@ -8,15 +8,24 @@
 # Checkpoints are downloaded automatically from HuggingFace on first run.
 # To use local files, set the paths below to absolute paths.
 
-# --- Checkpoints ---
+# --- Model ---
+#   windinet    WinDiNet: LTX-Video 2B with the physics-finetuned VAE decoder
+#   dpa-ltxv    LTX-Video 2B with a DPA-finetuned VAE (encoder + decoder), arXiv 2611.31651
+#   dpa-wan2.2  Wan2.2-TI2V-5B with a DPA-finetuned VAE, arXiv 2611.31651 (CUDA GPU, peak 24 GB)
+model: "windinet"
+# Hugging Face repo of all models, or a local directory with the same layout.
+hf_repo: "rabischof/windinet"
+
+# --- Checkpoints (LTX-Video models) ---
 # Logical names ("dit", "scalar_embedding", "vae_decoder") are resolved
-# automatically from huggingface.co/rabischof/windinet.
+# automatically from hf_repo (dpa-ltxv: its subfolder dpa-ltxv/).
 # You can also specify local file paths here.
+# dpa-wan2.2 loads its files from the subfolder dpa-wan2.2/ of hf_repo.
 checkpoint: "dit"
 scalar_checkpoint: "scalar_embedding"
 vae_checkpoint: "vae_decoder"
 
-# --- Model ---
+# --- Base model (LTX-Video models) ---
 model_source: "LTXV_2B_0.9.6_DEV"
 
 # --- Generation ---

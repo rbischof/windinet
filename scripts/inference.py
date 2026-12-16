@@ -6,6 +6,11 @@ Uses scalar conditioning (inlet speed + field size) to generate 112-frame
 velocity rollouts. Saves predictions as .npz (u_fields, v_fields, bldg_mask)
 in m/s (float16).
 
+Models (`model` in the config, or --model):
+    windinet     WinDiNet: LTX-Video 2B with the physics-finetuned VAE decoder (default)
+    dpa-ltxv     LTX-Video 2B with a DPA-finetuned VAE (arXiv 2611.31651)
+    dpa-wan2.2   Wan2.2-TI2V-5B with a DPA-finetuned VAE (arXiv 2611.31651)
+
 Input: a directory of samples, each consisting of:
     - A building footprint PNG (black=building, white=fluid, 256x256)
     - A JSON file with inlet_speed_mps and field_size_m
@@ -19,6 +24,7 @@ Usage:
 
 import argparse
 import json
+import os
 from copy import deepcopy
 from pathlib import Path
 
@@ -29,15 +35,24 @@ from PIL import Image
 from safetensors.torch import load_file
 from torch.amp import autocast
 
-from windinet.checkpoints import ensure_checkpoint
+from windinet.checkpoints import HF_REPO, ensure_checkpoint
 from windinet.inference.pipeline import LTXConditionPipeline
 from windinet.inference.model_loader import load_ltxv_components
+from windinet.inference.wan import WanWindModel
 from windinet.scalar_embeddings import ScalarEmbedding
 from windinet.config import ScalarConditioningConfig
 from windinet.visualization import render_wind_video
 
 W, H = 256, 256
 DTYPE = torch.bfloat16
+MODELS = ("windinet", "dpa-ltxv", "dpa-wan2.2")
+
+# Files of the DPA LTX-Video model in the Hub repo, by the logical names of the config's checkpoint keys
+DPA_LTXV_FILES = {
+    "dit": "dpa-ltxv/dit.safetensors",
+    "scalar_embedding": "dpa-ltxv/scalar_embedding.safetensors",
+    "vae_decoder": "dpa-ltxv/vae.safetensors",  # encoder + decoder
+}
 
 
 def parse_args():
@@ -47,6 +62,10 @@ def parse_args():
                     help="Directory with footprint PNGs and matching JSON files")
     ap.add_argument("--out_dir", type=Path, default=Path("outputs/inference"),
                     help="Output directory for .npz predictions")
+    ap.add_argument("--model", choices=MODELS, default=None,
+                    help="Override the model (default: windinet)")
+    ap.add_argument("--hf_repo", default=None,
+                    help="Override the Hugging Face repo, or a local directory with its layout")
     ap.add_argument("--checkpoint", type=Path, default=None,
                     help="Override transformer checkpoint path")
     ap.add_argument("--scalar_checkpoint", type=Path, default=None,
@@ -63,6 +82,10 @@ def load_config(args):
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
 
+    if args.model is not None:
+        cfg["model"] = args.model
+    if args.hf_repo is not None:
+        cfg["hf_repo"] = args.hf_repo
     if args.checkpoint is not None:
         cfg["checkpoint"] = str(args.checkpoint)
     if args.scalar_checkpoint is not None:
@@ -129,6 +152,70 @@ def load_scalar_embedding(checkpoint, scalar_cfg, device):
     return emb.to(device=device, dtype=DTYPE).eval()
 
 
+def load_model(cfg, model, hf_repo, scalar_cfg, device):
+    """Return predict(bmask, inlet_speed, field_size, seed) -> RGB video [T, H, W, 3] in [0, 1], frame 0 = condition."""
+    num_inference_steps = cfg.get("num_inference_steps", 2)
+    guidance_scale = cfg.get("guidance_scale", 1.0)
+    num_frames = cfg.get("num_frames", 113)
+    mag_cap_mps = cfg.get("mag_cap_mps", 30.0)
+
+    if model == "dpa-wan2.2":
+        if guidance_scale != 1.0:
+            raise ValueError("dpa-wan2.2 samples without guidance: set guidance_scale to 1.0")
+        # matmul precision and attention kernels of the paper's evaluation
+        torch.backends.cuda.matmul.allow_tf32 = True
+        torch.backends.cudnn.allow_tf32 = True
+        torch.backends.cuda.enable_cudnn_sdp(False)
+        print(f"Loading dpa-wan2.2 from {hf_repo}")
+        return WanWindModel(scalar_cfg, device, hf_repo, num_inference_steps=num_inference_steps,
+                            num_frames=num_frames, mag_cap_mps=mag_cap_mps)
+
+    # LTX-Video models: logical checkpoint names resolve to the selected model's files
+    names = DPA_LTXV_FILES if model == "dpa-ltxv" else {}
+    model_source = cfg.get("model_source", "LTXV_2B_0.9.6_DEV")
+    checkpoint = ensure_checkpoint(names.get(cfg["checkpoint"], cfg["checkpoint"]), hf_repo)
+    scalar_checkpoint = ensure_checkpoint(names.get(cfg["scalar_checkpoint"], cfg["scalar_checkpoint"]), hf_repo)
+
+    # VAE checkpoint (via env var or config)
+    vae_ckpt = cfg.get("vae_checkpoint")
+    if vae_ckpt and not os.getenv("WINDINET_VAE_ADAPTER_CKPT"):
+        os.environ["WINDINET_VAE_ADAPTER_CKPT"] = ensure_checkpoint(names.get(vae_ckpt, vae_ckpt), hf_repo)
+
+    pipe = make_pipe(model_source, device)
+    load_transformer_weights(pipe, checkpoint)
+    scalar_emb = load_scalar_embedding(scalar_checkpoint, scalar_cfg, device)
+    # the DPA DiT was trained on posterior-mean latents
+    condition_sample_mode = "argmax" if model == "dpa-ltxv" else "sample"
+
+    def predict(bmask, inlet_speed, field_size, seed):
+        cond_img = make_cond_image(inlet_speed, bmask, mag_cap_mps)
+        scalars = torch.tensor([[inlet_speed, field_size]], device=device, dtype=DTYPE)
+        prompt_embeds = scalar_emb(scalars)
+        prompt_mask = torch.ones(1, prompt_embeds.shape[1], device=device, dtype=torch.long)
+
+        g = torch.Generator(device=device).manual_seed(seed)
+        use_dtype = DTYPE if device.type == "cuda" else torch.float32
+        with autocast(device.type, dtype=use_dtype, enabled=(device.type != "mps")):
+            out = pipe(
+                prompt=None, negative_prompt=None,
+                image=cond_img, width=W, height=H,
+                num_frames=num_frames,
+                num_inference_steps=num_inference_steps,
+                guidance_scale=guidance_scale,
+                generator=g,
+                output_reference_comparison=False,
+                prompt_embeds=prompt_embeds,
+                prompt_attention_mask=prompt_mask,
+                negative_prompt_embeds=torch.zeros_like(prompt_embeds),
+                negative_prompt_attention_mask=prompt_mask.clone(),
+                output_type="pt",
+                condition_sample_mode=condition_sample_mode,
+            )
+        return out.frames[0].float().cpu().numpy().transpose(0, 2, 3, 1)
+
+    return predict
+
+
 def save_rgb_video(rgb, out_path, fps=12):
     """Save raw RGB composite video (model output before velocity conversion)."""
     import imageio.v3 as iio
@@ -153,20 +240,13 @@ def main():
         DTYPE = torch.float16
 
     # Load settings from config
-    model_source = cfg.get("model_source", "LTXV_2B_0.9.6_DEV")
-    checkpoint = ensure_checkpoint(cfg["checkpoint"])
-    scalar_checkpoint = ensure_checkpoint(cfg["scalar_checkpoint"])
+    model = cfg.get("model", "windinet")
+    if model not in MODELS:
+        raise ValueError(f"model must be one of {MODELS}, got {model!r}")
+    hf_repo = cfg.get("hf_repo", HF_REPO)
     num_inference_steps = cfg.get("num_inference_steps", 2)
-    guidance_scale = cfg.get("guidance_scale", 1.0)
-    num_frames = cfg.get("num_frames", 113)
     seed = cfg.get("seed", 42)
     mag_cap_mps = cfg.get("mag_cap_mps", 30.0)
-
-    # VAE decoder checkpoint (via env var or config)
-    import os
-    vae_ckpt = cfg.get("vae_checkpoint")
-    if vae_ckpt and not os.getenv("WINDINET_VAE_ADAPTER_CKPT"):
-        os.environ["WINDINET_VAE_ADAPTER_CKPT"] = ensure_checkpoint(vae_ckpt)
 
     # Build scalar conditioning config
     sc = cfg.get("scalar_conditioning", {})
@@ -197,11 +277,9 @@ def main():
 
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    pipe = make_pipe(model_source, device)
-    load_transformer_weights(pipe, checkpoint)
-    scalar_emb = load_scalar_embedding(scalar_checkpoint, scalar_cfg, device)
+    predict = load_model(cfg, model, hf_repo, scalar_cfg, device)
 
-    print(f"Generating {len(samples)} predictions -> {args.out_dir}  [steps={num_inference_steps}]")
+    print(f"Generating {len(samples)} predictions -> {args.out_dir}  [model={model}, steps={num_inference_steps}]")
 
     for i, (name, png_path, meta) in enumerate(samples):
         out_path = args.out_dir / f"{name}.npz"
@@ -213,32 +291,7 @@ def main():
         bmask = png_to_bmask(png_path)
         inlet_speed = float(meta["inlet_speed_mps"])
         field_size = float(meta["field_size_m"])
-        cond_img = make_cond_image(inlet_speed, bmask, mag_cap_mps)
-
-        scalars = torch.tensor([[inlet_speed, field_size]], device=device, dtype=DTYPE)
-        prompt_embeds = scalar_emb(scalars)
-        prompt_mask = torch.ones(1, prompt_embeds.shape[1], device=device, dtype=torch.long)
-
-        g = torch.Generator(device=device).manual_seed(seed + i)
-        use_dtype = DTYPE if device.type == "cuda" else torch.float32
-        with autocast(device.type, dtype=use_dtype, enabled=(device.type != "mps")):
-            out = pipe(
-                prompt=None, negative_prompt=None,
-                image=cond_img, width=W, height=H,
-                num_frames=num_frames,
-                num_inference_steps=num_inference_steps,
-                guidance_scale=guidance_scale,
-                generator=g,
-                output_reference_comparison=False,
-                prompt_embeds=prompt_embeds,
-                prompt_attention_mask=prompt_mask,
-                negative_prompt_embeds=torch.zeros_like(prompt_embeds),
-                negative_prompt_attention_mask=prompt_mask.clone(),
-                output_type="pt",
-            )
-
-        rgb = out.frames[0].float().cpu().numpy()
-        rgb = rgb.transpose(0, 2, 3, 1)
+        rgb = predict(bmask, inlet_speed, field_size, seed + i)
         u_fields = (rgb[..., 0] * 2.0 - 1.0) * mag_cap_mps
         v_fields = (rgb[..., 1] * 2.0 - 1.0) * mag_cap_mps
         u_fields, v_fields = u_fields[1:], v_fields[1:]

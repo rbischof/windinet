@@ -141,11 +141,13 @@ def _load_safetensors_vae(ckpt_path: str | Path):
     f = safe_open(str(ckpt_path), framework="pt", device="cpu")
     metadata = f.metadata() or {}
 
-    # Separate decoder weights from adapter weights
-    decoder_sd, in_sd, out_sd = {}, {}, {}
+    # Separate encoder/decoder weights from adapter weights
+    encoder_sd, decoder_sd, in_sd, out_sd = {}, {}, {}, {}
     for key in f.keys():
         tensor = f.get_tensor(key)
-        if key.startswith("decoder."):
+        if key.startswith("encoder."):
+            encoder_sd[key[len("encoder."):]] = tensor
+        elif key.startswith("decoder."):
             decoder_sd[key[len("decoder."):]] = tensor
         elif key.startswith("in_adapter."):
             in_sd[key[len("in_adapter."):]] = tensor
@@ -166,6 +168,8 @@ def _load_safetensors_vae(ckpt_path: str | Path):
         "in_adapter": in_sd,
         "out_adapter": out_sd,
     }
+    if encoder_sd:
+        ckpt["encoder"] = encoder_sd
     if decoder_sd:
         ckpt["decoder"] = decoder_sd
     return ckpt
@@ -204,6 +208,7 @@ def load_adapted_vae(
     k = int((ckpt or {}).get("k", 0))
     activation = str((ckpt or {}).get("activation", "gelu"))
     has_decoder = isinstance((ckpt or {}).get("decoder", None), dict)
+    has_encoder = isinstance((ckpt or {}).get("encoder", None), dict)
 
     if default_temb == AdaptedVAE.DEFAULT_INFERENCE_TEMB and ckpt is not None:
         ckpt_temb = ckpt.get("default_temb", None)
@@ -235,9 +240,16 @@ def load_adapted_vae(
         if verbose:
             print("[windinet] loaded finetuned decoder weights")
 
+    # Fully finetuned VAEs (DPA models) also replace the encoder, which encodes the conditioning frame
+    if ckpt is not None and has_encoder:
+        _strict_load(vae.encoder, ckpt["encoder"], "encoder")
+        if verbose:
+            print("[windinet] loaded finetuned encoder weights")
+
     meta = {
         "channels": channels, "n": n, "k": k, "activation": activation,
         "decoder_loaded": bool(ckpt is not None and has_decoder),
+        "encoder_loaded": bool(ckpt is not None and has_encoder),
         "default_temb": float(default_temb),
     }
     return model, meta

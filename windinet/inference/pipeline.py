@@ -666,6 +666,7 @@ class LTXConditionPipeline(DiffusionPipeline, FromSingleFileMixin, LTXVideoLoraL
         generator: Optional[torch.Generator] = None,
         device: Optional[torch.device] = None,
         dtype: Optional[torch.dtype] = None,
+        condition_sample_mode: str = "sample",
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
         num_latent_frames = (num_frames - 1) // self.vae_temporal_compression_ratio + 1
         latent_height = height // self.vae_spatial_compression_ratio
@@ -684,7 +685,9 @@ class LTXConditionPipeline(DiffusionPipeline, FromSingleFileMixin, LTXVideoLoraL
             extra_conditioning_mask = []
             extra_conditioning_num_latents = 0
             for data, strength, frame_index in zip(conditions, condition_strength, condition_frame_index, strict=False):
-                condition_latents = retrieve_latents(self.vae.encode(data), generator=generator)
+                condition_latents = retrieve_latents(
+                    self.vae.encode(data), generator=generator, sample_mode=condition_sample_mode
+                )
                 condition_latents = self._normalize_latents(
                     condition_latents, self.vae.latents_mean, self.vae.latents_std
                 ).to(device, dtype=dtype)
@@ -838,6 +841,7 @@ class LTXConditionPipeline(DiffusionPipeline, FromSingleFileMixin, LTXVideoLoraL
         callback_on_step_end: Optional[Callable[[int, int, Dict], None]] = None,
         callback_on_step_end_tensor_inputs: List[str] = ["latents"],
         max_sequence_length: int = 256,
+        condition_sample_mode: str = "sample",
     ):
         r"""
         Function invoked when calling the pipeline for generation.
@@ -931,6 +935,9 @@ class LTXConditionPipeline(DiffusionPipeline, FromSingleFileMixin, LTXVideoLoraL
                 `._callback_tensor_inputs` attribute of your pipeline class.
             max_sequence_length (`int` defaults to `128 `):
                 Maximum sequence length to use with the `prompt`.
+            condition_sample_mode (`str`, defaults to `"sample"`):
+                How the conditioning frames are encoded: `"sample"` draws from the VAE posterior, `"argmax"` takes its
+                mean (the DPA model, whose DiT was trained on posterior-mean latents).
 
         Examples:
 
@@ -1071,6 +1078,7 @@ class LTXConditionPipeline(DiffusionPipeline, FromSingleFileMixin, LTXVideoLoraL
             generator=generator,
             device=device,
             dtype=torch.float32,
+            condition_sample_mode=condition_sample_mode,
         )
 
         # 4.5. Process reference video (if provided) and concatenate at the beginning
